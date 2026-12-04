@@ -17,6 +17,7 @@
   - **Acrylic**：实时毛玻璃亚克力材质。
   - **None**：关闭原生窗口材质。
 - **支持独立设置窗口与弹出窗口**：监听 Obsidian `window-open` 与 Electron `browser-window-created` 事件，自动为 Obsidian 1.15+ 的独立「设置」窗口及弹出笔记窗口套用云母材质，并注入 `body.is-translucent` 与 `body.fluent2-popout-mica` 状态类。
+- **接管主题的窗口材质与强调色设置**：插件启用后会在 `body` 上标记 `fluent2-native-plugin-active` 与 `fluent2-native-material-*`，Fluent 2 主题的 Style Settings「窗口材质模式」随之锁定并直接跟随插件设置；开启「跟随系统主题色」时，主题内的「强调色来源」与「自定义强调色」也会同步锁定并在关闭后自动解锁。
 
 #### 2. Windows 11 系统个性化 7 阶主题色实时同步
 - **绕过 Chromium 限制**：Windows 下 Electron 渲染进程的纯 CSS 系统色 `AccentColor` 通常会回退为默认蓝。本插件直接通过只读 `reg.exe` 查询 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent` 中的 `AccentPalette`（32 字节 7 阶完整色板），并以 DWM `AccentColor` 与 Electron `systemPreferences.getAccentColor()` 作为逐级回退。
@@ -57,7 +58,7 @@
 
 ### 已知问题
 
-- **启用原生窗口材质后，页面内右键菜单无法显示 CSS 亚克力模糊**：受限于 Electron / Chromium 底层渲染机制，调用 `BrowserWindow.setBackgroundMaterial()` 开启 Windows 11 原生 Mica / Acrylic 后，页面内元素的 CSS `backdrop-filter` 高斯模糊会失效。搭配 Fluent 2 主题使用时，右键菜单、命令面板与弹窗会自动回退为接近不透明的亚克力底色，保证清晰可读。
+- **启用原生窗口材质后，页面内元素的 CSS `backdrop-filter: blur()` 会失效**（Chromium 合成层限制）。本插件会向文档注入 SVG 滤镜 `#f2-acrylic-blur` 并标记 `body.fluent2-acrylic-filter`，Fluent 2 主题据此让右键菜单与悬浮浮层改用 `backdrop-filter: url(#f2-acrylic-blur)`，在原生云母 / 亚克力窗口上继续呈现真实的亚克力毛玻璃；命令面板与弹窗等大面积表面仍使用接近不透明的亚克力底色以保证清晰可读。
 
 ### 安全与隐私说明
 
@@ -65,8 +66,9 @@
 
 ### 注入的 CSS 接口（供主题开发者参考）
 
-- **类名**：`body.is-translucent`、`body.fluent2-popout-mica`（仅次级窗口）、`body.fluent2-win-accent-synced`。
+- **类名**：`body.is-translucent`、`body.fluent2-popout-mica`（仅次级窗口）、`body.fluent2-win-accent-synced`、`body.fluent2-native-plugin-active`、`body.fluent2-native-material-mica|tabbed|acrylic|none`、`body.fluent2-acrylic-filter`。
 - **CSS 变量**：`--f2-win-accent-light3`、`--f2-win-accent-light2`、`--f2-win-accent-light1`、`--f2-win-accent-base`、`--f2-win-accent-dark1`、`--f2-win-accent-dark2`、`--f2-win-accent-dark3`、`--f2-win-on-accent-light`、`--f2-win-on-accent-dark`。
+- **SVG 滤镜**：文档内联 `<filter id="f2-acrylic-blur">`，可用 `backdrop-filter: url(#f2-acrylic-blur)` 引用；模糊半径会自动同步主题的 `--fluent2-acrylic-blur` 变量（`css-change` 时刷新）。
 
 ---
 
@@ -76,7 +78,7 @@ A zero-dependency Windows 11 companion plugin for Obsidian Desktop that brings n
 
 ### Features
 
-- **Native Windows 11 Window Materials**: Calls Electron's native `BrowserWindow.setBackgroundMaterial()` API to apply **Mica**, **Mica Alt (Tabbed)**, or **Acrylic** to the main window, pop-out note windows, and Obsidian 1.15+ standalone Settings windows.
+- **Native Windows 11 Window Materials**: Calls Electron's native `BrowserWindow.setBackgroundMaterial()` API to apply **Mica**, **Mica Alt (Tabbed)**, or **Acrylic** to the main window, pop-out note windows, and Obsidian 1.15+ standalone Settings windows. While enabled, the plugin owns the material (locking Fluent 2's Style Settings "Window Material" control) and locks the theme's "Accent Color" controls whenever "Follow System Accent Color" is turned on.
 - **Live 7-Shade Windows 11 Accent Color Sync**: Reads the full 7-shade `AccentPalette` from Windows 11 Personalization (with automatic WinUI 3 Light/Dark contrast mapping: `Dark1–Dark3` in Light mode, `Light1–Light3` in Dark mode) and syncs CSS custom properties across all open windows.
 - **Auto-Refresh & Commands**: Automatically detects wallpaper or accent color changes when returning focus to Obsidian or on a configurable polling interval, plus Command Palette actions to refresh or cycle window materials.
 
@@ -106,7 +108,7 @@ A zero-dependency Windows 11 companion plugin for Obsidian Desktop that brings n
 
 ### Known Issues
 
-- **CSS Acrylic blur on context menus is disabled while native Mica is active**: Due to an Electron / Chromium compositing limitation with `BrowserWindow.setBackgroundMaterial()`, CSS `backdrop-filter` blur stops rendering while native Windows 11 materials are active. When paired with the Fluent 2 theme, context menus, the Command Palette, and popovers automatically fall back to a near-opaque acrylic surface for readability.
+- **CSS `backdrop-filter: blur()` stops rendering while a native window material is active** (Chromium compositing limitation). The plugin injects an inline SVG filter `#f2-acrylic-blur` and marks `body.fluent2-acrylic-filter`, so the Fluent 2 theme can switch context menus and flyouts to `backdrop-filter: url(#f2-acrylic-blur)` and keep real frosted Acrylic on top of native Mica / Acrylic. Large surfaces such as the Command Palette and dialogs still use a near-opaque acrylic surface for readability.
 
 ### Security & Privacy
 

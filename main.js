@@ -56,7 +56,9 @@ const I18N = {
     focusName: "切回窗口时自动刷新",
     focusDesc: "修改系统壁纸或主题色后，切回 Obsidian 自动生效。",
     pollName: "后台检查间隔（秒）",
-    pollDesc: "填 0 则关闭定时检查，仅在启动或切回窗口时刷新。"
+    pollDesc: "填 0 则关闭定时检查，仅在启动或切回窗口时刷新。",
+    ssLockedNote: "已由 Fluent 2 Windows Native 插件接管，请在插件设置中切换窗口材质。",
+    ssAccentLockedNote: "已由 Fluent 2 Windows Native 插件接管，关闭插件的「跟随系统主题色」后可在此修改。"
   },
   en: {
     cmdRefresh: "Sync Window Material and System Accent",
@@ -89,7 +91,9 @@ const I18N = {
     focusName: "Refresh on Window Focus",
     focusDesc: "Updates automatically when returning to Obsidian after changing your wallpaper or accent.",
     pollName: "Auto-Check Interval (Seconds)",
-    pollDesc: "Set to 0 to check only on startup or window focus."
+    pollDesc: "Set to 0 to check only on startup or window focus.",
+    ssLockedNote: "Controlled by the Fluent 2 Windows Native plugin. Change the window material in the plugin settings.",
+    ssAccentLockedNote: "Controlled by the Fluent 2 Windows Native plugin. Disable \"Follow System Accent Color\" in the plugin settings to customize here."
   }
 };
 
@@ -105,6 +109,122 @@ const DEFAULT_SETTINGS = {
   autoRefreshOnFocus: true,
   pollIntervalSeconds: 15
 };
+
+const MATERIAL_VALUES = ["mica", "tabbed", "acrylic", "none"];
+const MATERIAL_CLASSES = MATERIAL_VALUES.map((value) => `fluent2-native-material-${value}`);
+const PLUGIN_ACTIVE_CLASS = "fluent2-native-plugin-active";
+const ACRYLIC_FILTER_CLASS = "fluent2-acrylic-filter";
+const ACRYLIC_FILTER_ID = "f2-acrylic-blur";
+const ACRYLIC_FILTER_FULLSCREEN_ID = "f2-acrylic-blur-fullscreen";
+const DEFAULT_ACRYLIC_BLUR = 24;
+const STYLE_SETTINGS_MATERIAL_ID = "fluent2-material-mode";
+const STYLE_SETTINGS_ACCENT_IDS = ["fluent2-accent-source", "fluent2-custom-accent"];
+
+/* Chromium cannot render CSS `backdrop-filter: blur()` on a transparent Electron window
+   (setBackgroundMaterial), and a bare SVG feGaussianBlur over transparent (0,0,0,0) pixels leaves
+   low output alpha so SrcOver lets sharp text underneath bleed straight through. Flooding with the
+   live Mica-matched light/dark surface color BEFORE compositing SourceGraphic over it ensures:
+   1. Output alpha = 1.0 everywhere -> 100% of sharp text underneath is replaced by silky blur.
+   2. Zero blackening -> warm/colored Windows 11 Mica hue is preserved naturally across the menu.
+   A second full-viewport filter (x=0, width=100%) avoids huge offscreen allocations on overlays
+   such as the PDF export progress screen (`body > .progress-bar`). */
+const ACRYLIC_FILTER_SVG = [
+  '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false"',
+  ' data-f2-acrylic-filter="true" style="position:absolute;width:0;height:0;pointer-events:none">',
+  `<filter id="${ACRYLIC_FILTER_ID}" x="-120%" y="-120%" width="340%" height="340%" color-interpolation-filters="sRGB">`,
+  '<feFlood flood-color="#f3f3f3" flood-opacity="1" result="micaBase"/>',
+  '<feComposite in="SourceGraphic" in2="micaBase" operator="over" result="composited"/>',
+  `<feGaussianBlur in="composited" stdDeviation="${DEFAULT_ACRYLIC_BLUR}" edgeMode="duplicate" result="blurred"/>`,
+  '<feComposite in="blurred" in2="micaBase" operator="over" result="filled"/>',
+  '<feColorMatrix in="filled" type="saturate" values="1.35"/>',
+  "</filter>",
+  `<filter id="${ACRYLIC_FILTER_FULLSCREEN_ID}" x="-5%" y="-5%" width="110%" height="110%" color-interpolation-filters="sRGB">`,
+  '<feFlood flood-color="#f3f3f3" flood-opacity="1" result="micaBase"/>',
+  '<feComposite in="SourceGraphic" in2="micaBase" operator="over" result="composited"/>',
+  `<feGaussianBlur in="composited" stdDeviation="${DEFAULT_ACRYLIC_BLUR}" edgeMode="duplicate" result="blurred"/>`,
+  '<feComposite in="blurred" in2="micaBase" operator="over" result="filled"/>',
+  '<feColorMatrix in="filled" type="saturate" values="1.35"/>',
+  "</filter></svg>"
+].join("");
+
+function computeMicaFloodColor(isDark, palette) {
+  const neutral = isDark ? "#222222" : "#f6f6f6";
+  if (!palette || !palette.base) {
+    return isDark ? "#202020" : "#f3f3f3";
+  }
+  const baseRgb = hexToRgb(neutral);
+  const accentRgb = hexToRgb(palette.base);
+  const weight = isDark ? 0.08 : 0.07;
+  const r = Math.round(baseRgb.r * (1 - weight) + accentRgb.r * weight);
+  const g = Math.round(baseRgb.g * (1 - weight) + accentRgb.g * weight);
+  const b = Math.round(baseRgb.b * (1 - weight) + accentRgb.b * weight);
+  return rgbToHex(r, g, b);
+}
+
+function resolveMaterial(value) {
+  return MATERIAL_VALUES.includes(value) ? value : "none";
+}
+
+function injectAcrylicFilterInto(doc) {
+  if (!doc || !doc.body) return false;
+  if (doc.getElementById(ACRYLIC_FILTER_ID) && doc.getElementById(ACRYLIC_FILTER_FULLSCREEN_ID)) {
+    return true;
+  }
+  try {
+    doc.querySelectorAll('svg[data-f2-acrylic-filter="true"]').forEach((node) => node.remove());
+    const holder = doc.createElement("div");
+    holder.innerHTML = ACRYLIC_FILTER_SVG;
+    const svg = holder.firstElementChild;
+    if (!svg) return false;
+    doc.body.appendChild(svg);
+  } catch (err) {
+    console.warn("[Fluent 2 Windows Native] Acrylic filter injection failed:", err);
+    return false;
+  }
+  return !!(doc.getElementById(ACRYLIC_FILTER_ID) && doc.getElementById(ACRYLIC_FILTER_FULLSCREEN_ID));
+}
+
+function syncAcrylicBlurRadiusIn(doc, palette) {
+  try {
+    const svg = doc && doc.querySelector('svg[data-f2-acrylic-filter="true"]');
+    if (!svg) return;
+    const view = doc.defaultView || window;
+    const isDark = !!(doc.body && doc.body.classList.contains("theme-dark"));
+    const floodColor = computeMicaFloodColor(isDark, palette);
+    svg.querySelectorAll("feFlood").forEach((node) => {
+      node.setAttribute("flood-color", floodColor);
+    });
+    let raw = "";
+    if (doc.body) {
+      raw = view.getComputedStyle(doc.body).getPropertyValue("--fluent2-acrylic-blur");
+    }
+    if (!raw || !raw.trim()) {
+      raw = view.getComputedStyle(doc.documentElement).getPropertyValue("--fluent2-acrylic-blur");
+    }
+    const px = parseFloat(raw);
+    const base = Number.isFinite(px) && px >= 0 ? px : DEFAULT_ACRYLIC_BLUR;
+    const dpr = Math.max(1, Math.min(Number(view.devicePixelRatio) || 1, 2));
+    const value = Math.min(64, Math.round(base * dpr * 10) / 10);
+    svg.querySelectorAll("feGaussianBlur").forEach((node) => {
+      node.setAttribute("stdDeviation", String(value));
+    });
+  } catch (_) {}
+}
+
+function applyPluginClassesTo(body, material, filterReady) {
+  if (!body) return;
+  body.classList.add(PLUGIN_ACTIVE_CLASS);
+  MATERIAL_CLASSES.forEach((cls) => body.classList.remove(cls));
+  body.classList.add(`fluent2-native-material-${resolveMaterial(material)}`);
+  body.classList.toggle(ACRYLIC_FILTER_CLASS, !!filterReady);
+}
+
+function removePluginClassesFrom(body) {
+  if (!body) return;
+  body.classList.remove(PLUGIN_ACTIVE_CLASS);
+  body.classList.remove(ACRYLIC_FILTER_CLASS);
+  MATERIAL_CLASSES.forEach((cls) => body.classList.remove(cls));
+}
 
 function getElectronRemote() {
   try {
@@ -296,8 +416,16 @@ class Fluent2WindowsNativePlugin extends Plugin {
     this._onBrowserWindowCreated = null;
     this._onWindowFocus = null;
     this._pollTimer = null;
+    this._settingsObserver = null;
+    this._settingsLockTimer = null;
 
     this.addSettingTab(new Fluent2WindowsNativeSettingTab(this.app, this));
+
+    // The plugin owns the window material: mark the document and lock the theme's Style Settings
+    // control on every platform (native materials themselves stay Windows-only).
+    this.applyDomStateToDocument(document, false);
+    this.setupSettingsObserver();
+    this.lockStyleSettingsMaterialOption();
 
     const tr = getStrings();
 
@@ -327,13 +455,15 @@ class Fluent2WindowsNativePlugin extends Plugin {
       this.refreshAll(false);
     });
 
-    // Re-apply core HSL accent when user switches Light / Dark mode
+    // Re-apply core HSL accent when user switches Light / Dark mode, and keep the SVG Acrylic
+    // blur radius / Style Settings lock in sync with Style Settings changes
     this.registerEvent(
       this.app.workspace.on("css-change", () => {
-        if (this.settings.syncSystemAccent && this.lastPalette) {
-          this.applyDomStateToDocument(document, false);
-          this.syncCssIntoAllBrowserWindows();
-        }
+        const activePalette = this.settings.syncSystemAccent ? this.lastPalette : null;
+        syncAcrylicBlurRadiusIn(document, activePalette);
+        this.lockStyleSettingsMaterialOption();
+        this.applyDomStateToDocument(document, false);
+        this.syncCssIntoAllBrowserWindows();
       })
     );
 
@@ -489,6 +619,7 @@ class Fluent2WindowsNativePlugin extends Plugin {
     const body = doc.body;
     const root = doc.documentElement;
     const matActive =
+      this.isWindows &&
       this.settings.material !== "none" &&
       (!isSecondary || this.settings.applyToPopoutWindows);
 
@@ -496,6 +627,13 @@ class Fluent2WindowsNativePlugin extends Plugin {
     if (isSecondary) {
       body.classList.toggle("fluent2-popout-mica", matActive);
     }
+
+    // Companion-plugin state for the Fluent 2 theme + real Acrylic filter for menus/flyouts
+    const filterReady = matActive ? injectAcrylicFilterInto(doc) : false;
+    if (filterReady) {
+      syncAcrylicBlurRadiusIn(doc, this.settings.syncSystemAccent ? this.lastPalette : null);
+    }
+    applyPluginClassesTo(body, matActive ? this.settings.material : "none", matActive && filterReady);
 
     const payload = this.buildPaletteCssPayload();
     if (payload) {
@@ -538,7 +676,15 @@ class Fluent2WindowsNativePlugin extends Plugin {
     const allWins = this.getAllBrowserWindows();
     const payload = this.buildPaletteCssPayload();
     const matActiveSecondary =
-      this.settings.material !== "none" && this.settings.applyToPopoutWindows;
+      this.isWindows &&
+      this.settings.material !== "none" &&
+      this.settings.applyToPopoutWindows;
+    const effectiveMaterial = matActiveSecondary ? resolveMaterial(this.settings.material) : "none";
+    const tr = getStrings();
+    const activePalette = this.settings.syncSystemAccent ? this.lastPalette : null;
+    const accentLocked = !!activePalette;
+    const floodLight = computeMicaFloodColor(false, activePalette);
+    const floodDark = computeMicaFloodColor(true, activePalette);
 
     for (const bw of allWins) {
       if (!bw || bw.isDestroyed()) continue;
@@ -550,8 +696,110 @@ class Fluent2WindowsNativePlugin extends Plugin {
           if (!document || !document.body || !document.documentElement) return;
           var body = document.body;
           var root = document.documentElement;
-          body.classList.toggle("is-translucent", ${JSON.stringify(matActiveSecondary)});
-          body.classList.toggle("fluent2-popout-mica", ${JSON.stringify(matActiveSecondary)});
+          var matActive = ${JSON.stringify(matActiveSecondary)};
+          body.classList.toggle("is-translucent", matActive);
+          body.classList.toggle("fluent2-popout-mica", matActive);
+
+          // Companion-plugin state + SVG Acrylic filter (same contract as the main window)
+          var filterId = ${JSON.stringify(ACRYLIC_FILTER_ID)};
+          var fsFilterId = ${JSON.stringify(ACRYLIC_FILTER_FULLSCREEN_ID)};
+          var filterReady = false;
+          if (matActive) {
+            try {
+              if (!document.getElementById(filterId) || !document.getElementById(fsFilterId)) {
+                document.querySelectorAll('svg[data-f2-acrylic-filter="true"]').forEach(function(n) { n.remove(); });
+                var holder = document.createElement("div");
+                holder.innerHTML = ${JSON.stringify(ACRYLIC_FILTER_SVG)};
+                if (holder.firstElementChild) body.appendChild(holder.firstElementChild);
+              }
+              filterReady = !!(document.getElementById(filterId) && document.getElementById(fsFilterId));
+            } catch (err) {
+              filterReady = false;
+            }
+            if (filterReady) {
+              try {
+                var svgEl = document.querySelector('svg[data-f2-acrylic-filter="true"]');
+                if (svgEl) {
+                  var floodColor = body.classList.contains("theme-dark")
+                    ? ${JSON.stringify(floodDark)}
+                    : ${JSON.stringify(floodLight)};
+                  svgEl.querySelectorAll("feFlood").forEach(function(node) {
+                    node.setAttribute("flood-color", floodColor);
+                  });
+                  var raw = getComputedStyle(body).getPropertyValue("--fluent2-acrylic-blur");
+                  if (!raw || !raw.trim()) {
+                    raw = getComputedStyle(root).getPropertyValue("--fluent2-acrylic-blur");
+                  }
+                  var px = parseFloat(raw);
+                  var base = isFinite(px) && px >= 0 ? px : ${JSON.stringify(DEFAULT_ACRYLIC_BLUR)};
+                  var dpr = Math.max(1, Math.min(Number(window.devicePixelRatio) || 1, 2));
+                  var radius = Math.min(64, Math.round(base * dpr * 10) / 10);
+                  svgEl.querySelectorAll("feGaussianBlur").forEach(function(node) {
+                    node.setAttribute("stdDeviation", String(radius));
+                  });
+                }
+              } catch (err) {}
+            }
+          }
+          body.classList.add(${JSON.stringify(PLUGIN_ACTIVE_CLASS)});
+          ${JSON.stringify(MATERIAL_CLASSES)}.forEach(function(cls) { body.classList.remove(cls); });
+          body.classList.add("fluent2-native-material-" + ${JSON.stringify(effectiveMaterial)});
+          body.classList.toggle(${JSON.stringify(ACRYLIC_FILTER_CLASS)}, matActive && filterReady);
+
+          // Lock Style Settings rows in standalone Settings windows too
+          window.__f2LockConfig = {
+            materialId: ${JSON.stringify(STYLE_SETTINGS_MATERIAL_ID)},
+            accentIds: ${JSON.stringify(STYLE_SETTINGS_ACCENT_IDS)},
+            materialNote: ${JSON.stringify(tr.ssLockedNote)},
+            accentNote: ${JSON.stringify(tr.ssAccentLockedNote)},
+            lockMaterial: true,
+            lockAccent: ${JSON.stringify(accentLocked)}
+          };
+          var applyLocks = function() {
+            var cfg = window.__f2LockConfig;
+            if (!cfg) return;
+            var setRow = function(id, locked, noteText) {
+              document.querySelectorAll('.setting-item[data-id="' + id + '"]').forEach(function(row) {
+                row.querySelectorAll("select, input, button").forEach(function(el) {
+                  el.disabled = !!locked;
+                });
+                row.classList.toggle("f2-plugin-locked", !!locked);
+                var existing = row.querySelector(".f2-plugin-lock-note");
+                if (locked) {
+                  if (!existing) {
+                    var info = row.querySelector(".setting-item-info") || row;
+                    var note = document.createElement("div");
+                    note.className = "setting-item-description f2-plugin-lock-note";
+                    note.textContent = noteText;
+                    info.appendChild(note);
+                  } else if (existing.textContent !== noteText) {
+                    existing.textContent = noteText;
+                  }
+                } else if (existing) {
+                  existing.remove();
+                }
+              });
+            };
+            setRow(cfg.materialId, cfg.lockMaterial, cfg.materialNote);
+            cfg.accentIds.forEach(function(id) {
+              setRow(id, cfg.lockAccent, cfg.accentNote);
+            });
+          };
+          applyLocks();
+          if (!window.__f2SettingsLockObserver && typeof MutationObserver !== "undefined") {
+            var lockTimer = null;
+            window.__f2SettingsLockObserver = new MutationObserver(function() {
+              if (lockTimer) clearTimeout(lockTimer);
+              lockTimer = setTimeout(function() {
+                lockTimer = null;
+                applyLocks();
+              }, 150);
+            });
+            try {
+              window.__f2SettingsLockObserver.observe(body, { childList: true, subtree: true });
+            } catch (err) {}
+          }
+
           var payload = ${JSON.stringify(payload)};
           if (payload) {
             body.classList.add("fluent2-win-accent-synced");
@@ -585,11 +833,84 @@ class Fluent2WindowsNativePlugin extends Plugin {
     }
   }
 
+  /* Locks the Fluent 2 theme's Style Settings "Window Material" control (always while active) and
+     "Accent Color" controls (while "Follow System Accent Color" is enabled). */
+  lockStyleSettingsMaterialOption() {
+    try {
+      const tr = getStrings();
+      const accentLocked = !!(this.settings.syncSystemAccent && this.lastPalette);
+      const setRow = (id, locked, noteText) => {
+        document.querySelectorAll(`.setting-item[data-id="${id}"]`).forEach((row) => {
+          row.querySelectorAll("select, input, button").forEach((el) => {
+            el.disabled = !!locked;
+          });
+          row.classList.toggle("f2-plugin-locked", !!locked);
+          const existing = row.querySelector(".f2-plugin-lock-note");
+          if (locked) {
+            if (!existing) {
+              const info = row.querySelector(".setting-item-info") || row;
+              const note = document.createElement("div");
+              note.className = "setting-item-description f2-plugin-lock-note";
+              note.textContent = noteText;
+              info.appendChild(note);
+            } else if (existing.textContent !== noteText) {
+              existing.textContent = noteText;
+            }
+          } else if (existing) {
+            existing.remove();
+          }
+        });
+      };
+
+      setRow(STYLE_SETTINGS_MATERIAL_ID, true, tr.ssLockedNote);
+      STYLE_SETTINGS_ACCENT_IDS.forEach((id) => {
+        setRow(id, accentLocked, tr.ssAccentLockedNote);
+      });
+    } catch (_) {}
+  }
+
+  setupSettingsObserver() {
+    if (this._settingsObserver || typeof MutationObserver === "undefined") return;
+    this._settingsLockTimer = null;
+    this._settingsObserver = new MutationObserver(() => {
+      if (this._settingsLockTimer) window.clearTimeout(this._settingsLockTimer);
+      this._settingsLockTimer = window.setTimeout(() => {
+        this._settingsLockTimer = null;
+        this.lockStyleSettingsMaterialOption();
+      }, 150);
+    });
+    try {
+      this._settingsObserver.observe(document.body, { childList: true, subtree: true });
+    } catch (_) {}
+  }
+
+  teardownSettingsObserver() {
+    if (this._settingsLockTimer) {
+      window.clearTimeout(this._settingsLockTimer);
+      this._settingsLockTimer = null;
+    }
+    if (this._settingsObserver) {
+      this._settingsObserver.disconnect();
+      this._settingsObserver = null;
+    }
+  }
+
+  teardownDomState() {
+    this.teardownSettingsObserver();
+    removePluginClassesFrom(document.body);
+    try {
+      document
+        .querySelectorAll('svg[data-f2-acrylic-filter="true"]')
+        .forEach((node) => node.remove());
+    } catch (_) {}
+  }
+
   async syncWindowsAccent(forceApply) {
     if (!this.isWindows) return;
     if (!this.settings.syncSystemAccent) {
       this.lastPaletteSignature = "";
       this.applyDomStateToDocument(document, false);
+      this.lockStyleSettingsMaterialOption();
       this.syncCssIntoAllBrowserWindows();
       return;
     }
@@ -612,6 +933,7 @@ class Fluent2WindowsNativePlugin extends Plugin {
       this.lastPalette = palette;
       this.lastPaletteSignature = sig;
       this.applyDomStateToDocument(document, false);
+      this.lockStyleSettingsMaterialOption();
       this.syncCssIntoAllBrowserWindows();
     }
   }
@@ -661,6 +983,51 @@ class Fluent2WindowsNativePlugin extends Plugin {
     this.settings.material = "none";
     this.settings.syncSystemAccent = false;
     this.applyMaterialToAllWindows();
+
+    // Hand window material and accent back to the theme: drop plugin classes, filter and locks
+    this.teardownDomState();
+    const unlockIds = [STYLE_SETTINGS_MATERIAL_ID, ...STYLE_SETTINGS_ACCENT_IDS];
+    try {
+      unlockIds.forEach((id) => {
+        document.querySelectorAll('.setting-item[data-id="' + id + '"]').forEach((row) => {
+          row.querySelectorAll("select, input, button").forEach((el) => {
+            el.disabled = false;
+          });
+          row.classList.remove("f2-plugin-locked");
+          row.querySelectorAll(".f2-plugin-lock-note").forEach((node) => node.remove());
+        });
+      });
+    } catch (_) {}
+
+    const mainWin = this.getMainBrowserWindow();
+    for (const bw of this.getAllBrowserWindows()) {
+      if (!bw || bw.isDestroyed()) continue;
+      if (mainWin && bw.id === mainWin.id) continue;
+      if (!bw.webContents || bw.webContents.isDestroyed()) continue;
+      const cleanupScript = `
+        (function() {
+          if (window.__f2SettingsLockObserver) {
+            try { window.__f2SettingsLockObserver.disconnect(); } catch (e) {}
+            window.__f2SettingsLockObserver = null;
+          }
+          window.__f2LockConfig = null;
+          if (!document || !document.body) return;
+          document.body.classList.remove(${JSON.stringify(PLUGIN_ACTIVE_CLASS)}, ${JSON.stringify(ACRYLIC_FILTER_CLASS)}, "fluent2-win-accent-synced");
+          ${JSON.stringify(MATERIAL_CLASSES)}.forEach(function(cls) { document.body.classList.remove(cls); });
+          document.querySelectorAll('svg[data-f2-acrylic-filter="true"]').forEach(function(n) { n.remove(); });
+          ${JSON.stringify(unlockIds)}.forEach(function(id) {
+            document.querySelectorAll('.setting-item[data-id="' + id + '"]').forEach(function(row) {
+              row.querySelectorAll("select, input, button").forEach(function(el) { el.disabled = false; });
+              row.classList.remove("f2-plugin-locked");
+              row.querySelectorAll(".f2-plugin-lock-note").forEach(function(n) { n.remove(); });
+            });
+          });
+        })();
+      `;
+      try {
+        bw.webContents.executeJavaScript(cleanupScript).catch(() => {});
+      } catch (_) {}
+    }
   }
 }
 
